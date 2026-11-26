@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YT Preview Handoff
 // @namespace    yt-preview-handoff
-// @version      1.5.0
+// @version      1.5.1
 // @description  Keeps the hover preview playing until the real YouTube player is ready, then hands off at the same timestamp.
 // @match        https://www.youtube.com/*
 // @run-at       document-idle
@@ -54,9 +54,21 @@
 
   const isWatch = () => location.pathname.startsWith('/watch');
 
+  // Shorts have their own player and flow; leave them alone entirely.
+  const SHORTS_SEL = [
+    'ytd-shorts', 'ytd-reel-shelf-renderer', 'ytd-reel-item-renderer', 'ytd-reel-video-renderer',
+    'ytm-shorts-lockup-view-model', 'ytm-shorts-lockup-view-model-v2', 'a[href*="/shorts/"]',
+  ].join(', ');
+  const SHORTS_LINK = 'a[href*="/shorts/"]';
+  const onShortsPage = () => location.pathname.startsWith('/shorts');
+  const isShorts = (el) =>
+    !!el?.closest?.(SHORTS_SEL) ||
+    !!el?.closest?.('ytd-video-preview, #video-preview')?.querySelector(SHORTS_LINK);
+
   function findPreviewVideo(x, y) {
     for (const v of document.querySelectorAll('video')) {
       if (v.closest('ytd-watch-flexy, ytd-miniplayer')) continue; // that's the real player
+      if (isShorts(v)) continue;
       if (v.paused || v.currentTime === 0 || v.readyState < 2) continue;
       const r = v.getBoundingClientRect();
       if (r.width < 50 || r.height < 30) continue;
@@ -468,6 +480,7 @@
     }
 
     if (e.target.closest?.('button, [role="button"], .ytp-button, yt-icon-button')) return;
+    if (onShortsPage() || isShorts(e.target)) return;
 
     // Preview already playing: hand it off and let the click navigate normally.
     const v = findPreviewVideo(e.clientX, e.clientY);
