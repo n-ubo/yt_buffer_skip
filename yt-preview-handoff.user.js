@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YT Preview Handoff
 // @namespace    yt-preview-handoff
-// @version      1.5.2
+// @version      1.5.3
 // @description  Keeps the hover preview playing until the real YouTube player is ready, then hands off at the same timestamp.
 // @match        https://www.youtube.com/*
 // @run-at       document-idle
@@ -115,14 +115,42 @@
     return v.closest('ytd-player')?.getPlayer?.() || null;
   }
 
-  function upgradeQuality(api) {
+  const QUALITY_HEIGHT = { highres: 4320, hd2880: 2880, hd2160: 2160, hd1440: 1440, hd1080: 1080, hd720: 720, large: 480, medium: 360, small: 240, tiny: 144 };
+  const QUALITY_RETRY_MS = 500; // how often we re-ask while the preview is still below target
+
+  // The preview player picks its stream for the tiny thumbnail it lives in, and
+  // keeps doing so after we move the video out. Tell it how big it is now, then
+  // ask for the sharpest level that fits (capped at MAX_QUALITY). Called
+  // repeatedly: the levels may not be known yet, and its auto mode drifts back.
+  function upgradeQuality(s) {
+    const api = s?.api;
+    if (!api) return;
     try {
-      const levels = api?.getAvailableQualityLevels?.() || [];
-      const best = QUALITY_ORDER.slice(QUALITY_ORDER.indexOf(MAX_QUALITY)).find((q) => levels.includes(q));
-      if (!best || best === api.getPlaybackQuality?.()) return;
+      const r = s.box.getBoundingClientRect();
+      const w = Math.round(r.width), h = Math.round(r.height);
+      if (w && h && (w !== s.sizedW || h !== s.sizedH)) {
+        s.sizedW = w;
+        s.sizedH = h;
+        api.setInternalSize?.(w, h);
+      }
+
+      const levels = api.getAvailableQualityLevels?.() || [];
+      const needH = Math.min(QUALITY_HEIGHT[MAX_QUALITY], h * (window.devicePixelRatio || 1));
+      const allowed = QUALITY_ORDER.slice(QUALITY_ORDER.indexOf(MAX_QUALITY)).filter((q) => levels.includes(q));
+      // Smallest level that covers the box, or the biggest allowed if none does.
+      const best = allowed.filter((q) => QUALITY_HEIGHT[q] >= needH).pop() || allowed[0];
+      if (!best) return log('no quality levels yet');
+
+      // Trust the decoded frames, not what the player says it selected.
+      // (Widescreen 1080p is shorter than 1080 rows, so compare as if 16:9.)
+      const haveH = Math.max(s.v.videoHeight, s.v.videoWidth * 9 / 16);
+      if (haveH >= QUALITY_HEIGHT[best] * 0.9) return;
       api.setPlaybackQualityRange?.(best, best);
-      log('preview quality ->', best);
-    } catch {}
+      api.setPlaybackQuality?.(best);
+      log('preview quality ->', best, 'have', s.v.videoHeight + 'p', 'levels', levels.join(','));
+    } catch (err) {
+      log('quality upgrade failed', err);
+    }
   }
 
   // Save the current frame, so if YouTube tears the preview down we show a
@@ -207,6 +235,9 @@
       css: '',
       userPaused: false,
       lastSnap: 0,
+      lastQuality: 0,
+      sizedW: 0,
+      sizedH: 0,
       navigated: false,
       navAt: 0,
       placed: false,
@@ -238,7 +269,7 @@
       MUTED.set.call(v, false);
     }
     P.play.call(v).catch(() => {});
-    upgradeQuality(api);
+    upgradeQuality(state);
 
     // Clicked something on the preview that didn't navigate (e.g. some overlay) -> give it back.
     state.revertTimer = setTimeout(() => {
@@ -288,6 +319,10 @@
     if (live && performance.now() - s.lastSnap > SNAP_MS) {
       s.lastSnap = performance.now();
       snapshot(s);
+    }
+    if (performance.now() - s.lastQuality > QUALITY_RETRY_MS) {
+      s.lastQuality = performance.now();
+      upgradeQuality(s);
     }
 
     // Keep the preview in the play/pause state the user chose.
@@ -530,7 +565,7 @@
     state.navigated = true;
     state.navAt = performance.now();
     clearTimeout(state.revertTimer);
-    upgradeQuality(state.api); // again, in case the levels weren't known yet at click time
+    upgradeQuality(state); // again, in case the levels weren't known yet at click time
   });
 
   document.addEventListener('yt-navigate-finish', () => {
