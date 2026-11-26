@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YT Preview Handoff
 // @namespace    yt-preview-handoff
-// @version      1.5.1
+// @version      1.5.2
 // @description  Keeps the hover preview playing until the real YouTube player is ready, then hands off at the same timestamp.
 // @match        https://www.youtube.com/*
 // @run-at       document-idle
@@ -36,7 +36,8 @@
   const SYNC_TOLERANCE = 0.35;  // seconds of drift we accept at handoff
   const PREVIEW_WAIT_MS = 2500; // early click: max wait for the preview to start before navigating anyway
   const SNAP_MS = 200;          // how often we save the current frame (shown if the video drops out)
-  const FRAME_WAIT_MS = 1000;   // max wait for the real player to paint a frame before handing off anyway
+  const FRAME_WAIT_MS = 1000;   // paused: max wait for the real player to paint a frame before handing off anyway
+  const PROGRESS_S = 0.2;       // playing: how far the real player must advance before we trust it's playing
   const MAX_QUALITY = 'hd1080'; // highest quality we ask the preview to switch to
 
   const QUALITY_ORDER = ['highres', 'hd2880', 'hd2160', 'hd1440', 'hd1080', 'hd720', 'large', 'medium', 'small', 'tiny'];
@@ -308,7 +309,8 @@
   }
 
   // True once the real player has actually painted a frame at the current position,
-  // so revealing it doesn't flash black.
+  // so revealing it doesn't flash black. When playing, it also has to be really
+  // playing (time moving forward), not stuck buffering after its first frame.
   function frameShown(mv) {
     const s = state;
     if (s.frameFor !== mv) {
@@ -320,12 +322,15 @@
         if (state === s && s.frameFor === mv) s.frameOk = true;
       });
     }
-    if (s.frameOk) return true;
-    if (performance.now() - s.frameT0 > FRAME_WAIT_MS) return true;
-    if (!mv.requestVideoFrameCallback) {
-      return s.userPaused ? performance.now() - s.frameT0 > 150 : mv.currentTime !== s.frameCT;
+    const waited = performance.now() - s.frameT0;
+    if (s.userPaused) {
+      if (s.frameOk || waited > FRAME_WAIT_MS) return true;
+      return !mv.requestVideoFrameCallback && waited > 150;
     }
-    return false;
+    // Playing: no timeout here. If the real player is still buffering, the preview
+    // keeps covering it (tryHandoff re-seeks if it drifts; GIVE_UP_MS is the backstop).
+    const painted = s.frameOk || !mv.requestVideoFrameCallback;
+    return painted && mv.currentTime - s.frameCT >= PROGRESS_S;
   }
 
   // Returns true once the handoff is done.
