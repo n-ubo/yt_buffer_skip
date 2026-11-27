@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YT Preview Handoff
 // @namespace    yt-preview-handoff
-// @version      1.5.3
+// @version      1.5.4
 // @description  Keeps the hover preview playing until the real YouTube player is ready, then hands off at the same timestamp.
 // @match        https://www.youtube.com/*
 // @run-at       document-idle
@@ -39,6 +39,9 @@
   const FRAME_WAIT_MS = 1000;   // paused: max wait for the real player to paint a frame before handing off anyway
   const PROGRESS_S = 0.2;       // playing: how far the real player must advance before we trust it's playing
   const MAX_QUALITY = 'hd1080'; // highest quality we ask the preview to switch to
+  const LEAD_S = 1.5;           // playing: seek the real player this far ahead of the preview, then wait for it there (doubles per retry)
+  const MAX_SEEKS = 3;          // playing: stop chasing after this many seeks and hand off as soon as the real player plays
+  const STALL_MS = 2000;        // preview stuck this long after navigating -> YouTube killed it, hand off right away
 
   const QUALITY_ORDER = ['highres', 'hd2880', 'hd2160', 'hd1440', 'hd1080', 'hd720', 'large', 'medium', 'small', 'tiny'];
   const VIDEO_CSS = 'position:absolute;inset:0;width:100%;height:100%;object-fit:contain;';
@@ -116,7 +119,9 @@
   }
 
   const QUALITY_HEIGHT = { highres: 4320, hd2880: 2880, hd2160: 2160, hd1440: 1440, hd1080: 1080, hd720: 720, large: 480, medium: 360, small: 240, tiny: 144 };
-  const QUALITY_RETRY_MS = 500; // how often we re-ask while the preview is still below target
+  const QUALITY_RETRY_MS = 500;  // how often we check whether the preview is still below target
+  const QUALITY_REASK_MS = 5000; // min time before asking for the same level again
+  const QUALITY_MAX_ASKS = 3;    // every ask can make the preview refetch, so don't keep hammering it
 
   // The preview player picks its stream for the tiny thumbnail it lives in, and
   // keeps doing so after we move the video out. Tell it how big it is now, then
@@ -145,6 +150,17 @@
       // (Widescreen 1080p is shorter than 1080 rows, so compare as if 16:9.)
       const haveH = Math.max(s.v.videoHeight, s.v.videoWidth * 9 / 16);
       if (haveH >= QUALITY_HEIGHT[best] * 0.9) return;
+      // The decoded frames lag the request by whatever was already buffered at the
+      // old quality, so don't re-ask just because they haven't caught up yet. Each
+      // ask can make the preview drop its buffer and refetch, which starves it and
+      // competes with the real player for bandwidth.
+      const now = performance.now();
+      if (s.qAsks >= QUALITY_MAX_ASKS) return;
+      if (s.qWant === best && now - s.qAt < QUALITY_REASK_MS) return;
+      if (s.qWant === best && api.getPlaybackQuality?.() === best) return;
+      s.qWant = best;
+      s.qAt = now;
+      s.qAsks++;
       api.setPlaybackQualityRange?.(best, best);
       api.setPlaybackQuality?.(best);
       log('preview quality ->', best, 'have', s.v.videoHeight + 'p', 'levels', levels.join(','));
@@ -236,6 +252,15 @@
       userPaused: false,
       lastSnap: 0,
       lastQuality: 0,
+      qWant: null,
+      qAt: 0,
+      qAsks: 0,
+      lastPT: v.currentTime,
+      lastPTAt: performance.now(),
+      lastGoodT: v.currentTime,
+      parked: false,
+      lead: 0,
+      seeks: 0,
       sizedW: 0,
       sizedH: 0,
       navigated: false,
@@ -288,6 +313,8 @@
     else P.play.call(s.v).catch(() => {});
     s.icon.style.opacity = s.userPaused ? '1' : '0';
     s.frameFor = null; // the real player has to show a frame in the new state first
+    s.parked = false;
+    s.lastPTAt = performance.now();
     log(s.userPaused ? 'paused' : 'resumed');
   }
 
@@ -316,6 +343,11 @@
     // Show the last saved frame whenever the video has nothing to show.
     const live = v.readyState >= 2 && v.videoWidth > 0;
     s.snap.style.visibility = live ? 'hidden' : 'visible';
+    if (live && v.currentTime !== s.lastPT) {
+      s.lastPT = v.currentTime;
+      s.lastPTAt = performance.now();
+      s.lastGoodT = v.currentTime;
+    }
     if (live && performance.now() - s.lastSnap > SNAP_MS) {
       s.lastSnap = performance.now();
       snapshot(s);
@@ -330,7 +362,10 @@
     else if (!s.userPaused && v.paused && live && !v.ended) P.play.call(v).catch(() => {});
 
     if (s.navigated) {
-      if (performance.now() - s.navAt > GIVE_UP_MS) return cleanup();
+      if (performance.now() - s.navAt > GIVE_UP_MS) return abandon('timed out');
+      // YouTube tears down the preview player after navigating; once it stops feeding
+      // the video, it freezes. Don't sit on a frozen frame, hand over now.
+      if (!s.userPaused && performance.now() - s.lastPTAt > STALL_MS) return abandon('preview stalled');
 
       const pl = document.querySelector('ytd-watch-flexy:not([hidden]) #movie_player');
       if (pl) {
@@ -368,6 +403,12 @@
     return painted && mv.currentTime - s.frameCT >= PROGRESS_S;
   }
 
+  function seekMain(pl, t) {
+    pl.seekTo(t, true);
+    state.seekAt = performance.now();
+    state.frameFor = null;
+  }
+
   // Returns true once the handoff is done.
   function tryHandoff() {
     if (!isWatch()) return false;
@@ -386,30 +427,77 @@
     if (s.userPaused && !mv.paused) pl.pauseVideo?.();
 
     if (pl.classList.contains('ad-showing')) return false;
-    if (mv.readyState < (s.userPaused ? 2 : 3)) return false;
+    // Seek as soon as the real player knows the video, so it doesn't first buffer
+    // from the start just to throw that away.
+    if (mv.readyState < 1) return false;
 
+    const now = performance.now();
     const target = s.v.currentTime;
+    const ahead = mv.currentTime - target; // > 0: real player is ahead of the preview
 
-    if (Math.abs(mv.currentTime - target) > SYNC_TOLERANCE) {
-      if (performance.now() - s.seekAt > 1200) {
-        log('seeking main to', target);
-        pl.seekTo(target + (s.userPaused ? 0 : 0.15), true);
-        s.seekAt = performance.now();
-        s.frameFor = null;
+    if (s.userPaused) {
+      if (Math.abs(ahead) > SYNC_TOLERANCE) {
+        if (now - s.seekAt > 1000) seekMain(pl, target);
+        return false;
       }
-      return false;
+      if (mv.readyState < 2 || !frameShown(mv)) return false;
+      log('handoff at', mv.currentTime, '(paused)');
+      finish();
+      return true;
     }
 
-    if (!s.userPaused && mv.paused) {
+    // Playing. Seeking the real player to where the preview is *now* never lands:
+    // by the time it has buffered, the preview has moved on, so it seeks again,
+    // and every seek is a rebuffer (that's what triggers YouTube's
+    // "experiencing interruptions" toast). Instead seek ahead, hold it paused there,
+    // and start it when the preview arrives. Too slow? Retry further ahead.
+    if (ahead < -SYNC_TOLERANCE || ahead > s.lead + 1) {
+      if (s.seeks < MAX_SEEKS) {
+        if (now - s.seekAt < 500) return false;
+        s.lead = LEAD_S * 2 ** s.seeks;
+        s.seeks++;
+        s.parked = true;
+        pl.pauseVideo?.();
+        seekMain(pl, target + s.lead);
+        log('seek', s.seeks, 'main to', target + s.lead, 'lead', s.lead);
+        return false;
+      }
+      // Out of retries: stop chasing, hand off as soon as it really plays (small jump).
+      s.parked = false;
+    } else if (s.parked) {
+      if (ahead > 0.1) {
+        if (!mv.paused) pl.pauseVideo?.(); // hold it until the preview gets there
+        return false;
+      }
+      s.parked = false;
+      s.frameFor = null;
+      log('preview reached', mv.currentTime, 'starting main');
+    }
+
+    if (mv.paused) {
       pl.playVideo?.();
       return false;
     }
+    if (mv.readyState < 3 || !frameShown(mv)) return false;
 
-    if (!frameShown(mv)) return false;
-
-    log('handoff at', mv.currentTime, s.userPaused ? '(paused)' : '');
+    log('handoff at', mv.currentTime, 'drift', ahead.toFixed(2));
     finish();
     return true;
+  }
+
+  // Give up on the overlay, but leave the real player where the preview was and playing,
+  // instead of wherever it happened to be (often the very start).
+  function abandon(why) {
+    const s = state;
+    log('abandon:', why);
+    const pl = mainPlayer();
+    const mv = pl?.querySelector('video.html5-main-video');
+    if (isWatch() && pl && mv && mv !== s.v) {
+      if (Math.abs(mv.currentTime - s.lastGoodT) > SYNC_TOLERANCE) pl.seekTo?.(s.lastGoodT, true);
+      if (s.userPaused) pl.pauseVideo?.();
+      else pl.playVideo?.();
+    }
+    cleanup();
   }
 
   function finish() {
