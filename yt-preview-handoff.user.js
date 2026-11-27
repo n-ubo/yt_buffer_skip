@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YT Preview Handoff
 // @namespace    yt-preview-handoff
-// @version      1.5.4
+// @version      1.5.5
 // @description  Keeps the hover preview playing until the real YouTube player is ready, then hands off at the same timestamp.
 // @match        https://www.youtube.com/*
 // @run-at       document-idle
@@ -41,7 +41,8 @@
   const MAX_QUALITY = 'hd1080'; // highest quality we ask the preview to switch to
   const LEAD_S = 1.5;           // playing: seek the real player this far ahead of the preview, then wait for it there (doubles per retry)
   const MAX_SEEKS = 3;          // playing: stop chasing after this many seeks and hand off as soon as the real player plays
-  const STALL_MS = 2000;        // preview stuck this long after navigating -> YouTube killed it, hand off right away
+  const STALL_MS = 2000;
+  const SMALL_SEEK_S = 1;       // the preview player may still nudge currentTime by this much (quality switches do)        // preview stuck this long after navigating -> YouTube killed it, hand off right away
 
   const QUALITY_ORDER = ['highres', 'hd2880', 'hd2160', 'hd1440', 'hd1080', 'hd720', 'large', 'medium', 'small', 'tiny'];
   const VIDEO_CSS = 'position:absolute;inset:0;width:100%;height:100%;object-fit:contain;';
@@ -101,7 +102,11 @@
       Object.defineProperty(v, k, {
         configurable: true,
         get() { return desc.get.call(this); },
-        set() {},
+        // Block resets (e.g. back to 0 on teardown), but let the preview player make
+        // the small seeks it uses to switch quality; blocking those stalls it.
+        set(val) {
+          if (k === 'currentTime' && val > 0 && Math.abs(val - desc.get.call(this)) < SMALL_SEEK_S) desc.set.call(this, val);
+        },
       });
     }
   }
@@ -215,7 +220,7 @@
 
   // ---------- lifecycle ----------
 
-  function start(v) {
+  function start(v, link) {
     cleanup(true);
 
     const api = previewApi(v); // before we move it out of the player
@@ -236,12 +241,15 @@
     });
 
     const snap = document.createElement('canvas');
-    snap.style.cssText = VIDEO_CSS + 'visibility:hidden;';
+    snap.style.cssText = VIDEO_CSS; // shown until the video itself is moved in
     const icon = makePlayIcon();
 
     const pl = mainPlayer();
     state = {
       v,
+      link,
+      moved: false,
+      navRetried: false,
       box,
       snap,
       icon,
@@ -277,28 +285,48 @@
       revertTimer: 0,
     };
 
+    const s = state;
     guard(v);
-    // A synchronous remove+insert doesn't trigger the "paused because removed" rule,
-    // so the video keeps playing through the move.
-    box.appendChild(v);
+    snapshot(s);
     box.appendChild(snap); // above the video, only shown when the video drops out
     box.appendChild(icon);
     document.body.appendChild(box);
-    v.style.cssText = VIDEO_CSS;
-    state.css = v.style.cssText;
-    snapshot(state);
 
     // We're inside a click, so unmuted playback is allowed.
     if (pl && pl.isMuted && !pl.isMuted()) {
       VOL.set.call(v, Math.min(1, (pl.getVolume?.() ?? 100) / 100));
       MUTED.set.call(v, false);
     }
-    P.play.call(v).catch(() => {});
-    upgradeQuality(state);
 
-    // Clicked something on the preview that didn't navigate (e.g. some overlay) -> give it back.
-    state.revertTimer = setTimeout(() => {
-      if (state && !state.navigated) cleanup(true);
+    // Move the video only after the click has finished dispatching. Moving it during
+    // the click takes the click target out of the thumbnail, so YouTube's own handler
+    // no longer sees a click on that video and doesn't open the watch page.
+    // (A move is a synchronous remove+insert, so the video keeps playing through it.)
+    setTimeout(() => {
+      if (state !== s) return;
+      box.insertBefore(v, snap);
+      v.style.cssText = VIDEO_CSS;
+      s.css = v.style.cssText;
+      s.moved = true;
+      P.play.call(v).catch(() => {});
+    }, 0);
+
+    // Nothing navigated: retry YouTube's link once, then load the page the hard way.
+    // No link (clicked some overlay on the preview) -> just give the video back.
+    s.revertTimer = setTimeout(function check() {
+      if (state !== s || s.navigated) return;
+      if (!s.link) return cleanup(true);
+      if (!s.navRetried) {
+        s.navRetried = true;
+        log('no navigation, retrying the link');
+        go(s.link);
+        s.revertTimer = setTimeout(check, NAV_WINDOW_MS);
+        return;
+      }
+      log('still no navigation, loading the page');
+      const href = s.link.href;
+      cleanup(true);
+      location.href = href;
     }, NAV_WINDOW_MS);
 
     log('started at', v.currentTime);
@@ -336,6 +364,10 @@
     if (!state) return;
     const s = state;
     const v = s.v;
+    if (!s.moved) {
+      s.raf = requestAnimationFrame(tick);
+      return;
+    }
 
     // YouTube's preview player keeps restyling "its" video; keep ours.
     if (v.style.cssText !== s.css) v.style.cssText = VIDEO_CSS;
@@ -352,7 +384,9 @@
       s.lastSnap = performance.now();
       snapshot(s);
     }
-    if (performance.now() - s.lastQuality > QUALITY_RETRY_MS) {
+    // Only touch the preview's quality once the watch page is on its way; doing it
+    // during the click makes the preview rebuffer (and YouTube show its toast).
+    if (s.navigated && performance.now() - s.lastQuality > QUALITY_RETRY_MS) {
       s.lastQuality = performance.now();
       upgradeQuality(s);
     }
@@ -551,6 +585,15 @@
     return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
   }
 
+  // The watch link a click on a preview / thumbnail belongs to, for when YouTube doesn't navigate.
+  function watchLink(el) {
+    const LINK = 'a[href*="/watch"]';
+    return el.closest?.(LINK) ||
+      el.closest?.('ytd-video-preview, #video-preview, ytd-rich-item-renderer, ytd-video-renderer, ' +
+        'ytd-compact-video-renderer, ytd-grid-video-renderer, yt-lockup-view-model')?.querySelector(LINK) ||
+      null;
+  }
+
   // Re-fire the click on YouTube's own link so it does its normal in-page navigation.
   function go(a) {
     if (!a.isConnected) { location.href = a.href; return; }
@@ -578,7 +621,7 @@
       if (v && v.currentTime > 0.1) {
         log('preview started, navigating');
         clearPending();
-        start(v);
+        start(v, p.a);
         go(p.a);
         return;
       }
@@ -614,7 +657,7 @@
     const v = findPreviewVideo(e.clientX, e.clientY);
     if (v) {
       clearPending();
-      start(v);
+      start(v, watchLink(e.target));
       return;
     }
 
