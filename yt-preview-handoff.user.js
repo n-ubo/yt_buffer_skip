@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YT Preview Handoff
 // @namespace    yt-preview-handoff
-// @version      1.5.5
+// @version      1.5.6
 // @description  Keeps the hover preview playing until the real YouTube player is ready, then hands off at the same timestamp.
 // @match        https://www.youtube.com/*
 // @run-at       document-idle
@@ -46,6 +46,18 @@
 
   const QUALITY_ORDER = ['highres', 'hd2880', 'hd2160', 'hd1440', 'hd1080', 'hd720', 'large', 'medium', 'small', 'tiny'];
   const VIDEO_CSS = 'position:absolute;inset:0;width:100%;height:100%;object-fit:contain;';
+
+  // Muted hover previews show (auto-)captions, which cover most of the small
+  // preview. Hide them there only; the real watch-page player keeps its captions.
+  const noPreviewCaptions = document.createElement('style');
+  noPreviewCaptions.textContent = `
+    ytd-video-preview .ytp-caption-window-container,
+    #video-preview .ytp-caption-window-container,
+    #inline-preview-player .ytp-caption-window-container,
+    ytd-video-preview .caption-window,
+    #video-preview .caption-window { display: none !important; }
+  `;
+  (document.head || document.documentElement).appendChild(noPreviewCaptions);
 
   let state = null;
   let pending = null; // early click waiting for the preview to start
