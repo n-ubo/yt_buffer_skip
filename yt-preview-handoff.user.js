@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YT Preview Handoff
 // @namespace    yt-preview-handoff
-// @version      1.5.6
+// @version      1.5.7
 // @description  Keeps the hover preview playing until the real YouTube player is ready, then hands off at the same timestamp.
 // @match        https://www.youtube.com/*
 // @run-at       document-idle
@@ -41,8 +41,8 @@
   const MAX_QUALITY = 'hd1080'; // highest quality we ask the preview to switch to
   const LEAD_S = 1.5;           // playing: seek the real player this far ahead of the preview, then wait for it there (doubles per retry)
   const MAX_SEEKS = 3;          // playing: stop chasing after this many seeks and hand off as soon as the real player plays
-  const STALL_MS = 2000;
-  const SMALL_SEEK_S = 1;       // the preview player may still nudge currentTime by this much (quality switches do)        // preview stuck this long after navigating -> YouTube killed it, hand off right away
+  const STALL_MS = 2000;        // preview stuck this long after navigating -> YouTube killed it, hand off right away
+  const SMALL_SEEK_S = 1;       // the preview player may still nudge currentTime by this much (quality switches do)
 
   const QUALITY_ORDER = ['highres', 'hd2880', 'hd2160', 'hd1440', 'hd1080', 'hd720', 'large', 'medium', 'small', 'tiny'];
   const VIDEO_CSS = 'position:absolute;inset:0;width:100%;height:100%;object-fit:contain;';
@@ -96,18 +96,22 @@
   }
 
   // YouTube's inline player will try to kill the element once you navigate.
-  // Block the calls it uses to do that while we're borrowing it.
+  // Block the calls it uses to do that while we're borrowing it, but remember them:
+  // the same player and element are reused for the next hover, so they have to end
+  // up in the state YouTube thinks they're in. Returns what was blocked.
   function guard(v) {
+    const blocked = { src: null, load: false, muted: null, volume: null };
+    const blockSrc = (apply) => { blocked.src = apply; blocked.load = false; };
     const noop = function () {};
     const isSrc = (n) => String(n).toLowerCase() === 'src';
     v.pause = noop;
-    v.load = noop;
+    v.load = () => { blocked.load = true; };
     v.removeAttribute = function (n) {
-      if (isSrc(n)) return;
+      if (isSrc(n)) return blockSrc(() => v.removeAttribute('src'));
       return Element.prototype.removeAttribute.call(this, n);
     };
     v.setAttribute = function (n, val) {
-      if (isSrc(n)) return;
+      if (isSrc(n)) return blockSrc(() => v.setAttribute('src', val));
       return Element.prototype.setAttribute.call(this, n, val);
     };
     for (const [k, desc] of GUARDED) {
@@ -117,10 +121,13 @@
         // Block resets (e.g. back to 0 on teardown), but let the preview player make
         // the small seeks it uses to switch quality; blocking those stalls it.
         set(val) {
-          if (k === 'currentTime' && val > 0 && Math.abs(val - desc.get.call(this)) < SMALL_SEEK_S) desc.set.call(this, val);
+          if (k === 'src' || k === 'srcObject') blockSrc(() => { v[k] = val; });
+          else if (k === 'muted' || k === 'volume') blocked[k] = val;
+          else if (val > 0 && Math.abs(val - desc.get.call(this)) < SMALL_SEEK_S) desc.set.call(this, val);
         },
       });
     }
+    return blocked;
   }
 
   function unguard(v) {
@@ -268,6 +275,8 @@
       api,
       home: { parent: v.parentNode, next: v.nextSibling, css: v.style.cssText },
       origMuted: MUTED.get.call(v),
+      origVolume: VOL.get.call(v),
+      blocked: null,
       css: '',
       userPaused: false,
       lastSnap: 0,
@@ -298,7 +307,7 @@
     };
 
     const s = state;
-    guard(v);
+    s.blocked = guard(v);
     snapshot(s);
     box.appendChild(snap); // above the video, only shown when the video drops out
     box.appendChild(icon);
@@ -567,23 +576,35 @@
 
     if (s.mutedMain && !s.mainWasMuted) mainPlayer()?.unMute?.();
 
-    if (revert) {
-      MUTED.set.call(s.v, s.origMuted);
-    } else {
-      P.pause.call(s.v);
-      MUTED.set.call(s.v, true);
-    }
+    if (!revert) P.pause.call(s.v);
+    MUTED.set.call(s.v, s.blocked.muted ?? s.origMuted);
+    VOL.set.call(s.v, s.blocked.volume ?? s.origVolume);
 
     unguard(s.v);
     s.v.style.cssText = s.home.css;
-    if (s.home.parent && s.home.parent.isConnected) {
-      const next = s.home.next && s.home.next.parentNode === s.home.parent ? s.home.next : null;
-      s.home.parent.insertBefore(s.v, next);
-    } else {
-      s.v.remove();
-    }
+    // Put the video back even if YouTube has detached the preview for now: it keeps
+    // the player around for the next hover, and without its video that stays black.
+    const { parent, next } = s.home;
+    const replaced = parent && [...parent.querySelectorAll('video')].some((o) => o !== s.v);
+    if (parent && !replaced) parent.insertBefore(s.v, next?.parentNode === parent ? next : null);
+    else s.v.remove();
+    releasePlayer(s);
     s.box.remove();
     log('cleaned up', revert ? '(reverted)' : '');
+  }
+
+  // Undo what we did to the preview player and catch it up on what we blocked.
+  function releasePlayer(s) {
+    try {
+      s.blocked.src?.();
+      if (s.blocked.load) s.v.load();
+      // No arguments = follow the thumbnail's size again. Otherwise the next preview
+      // is laid out at watch-page size and mostly falls outside its thumbnail.
+      if (s.sizedW) s.api?.setInternalSize?.();
+      if (s.qAsks) s.api?.setPlaybackQualityRange?.('auto', 'auto');
+    } catch (err) {
+      log('restoring the preview player failed', err);
+    }
   }
 
   // ---------- early clicks ----------
